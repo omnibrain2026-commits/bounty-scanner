@@ -2,10 +2,9 @@
 """
 Bounty Sniper — Live Verified GitHub Cash Bounty Scanner.
 
-Uses high-signal escrow bot fingerprints (`commenter:algora-pbc[bot]`,
-`commenter:opire-bot[bot]`) and verified direct-payout engineering orgs
-(`Expensify`, `projectdiscovery`, `tscircuit`, `antiwork`) to surface
-100% real, unassigned cash bounties with zero Web3/mirror spam.
+Queries known cash-paying engineering repositories directly via `/repos/.../issues`
+(works even before `gh auth login`, unaffected by unauthenticated `/search/issues`
+throttling) AND supplements with authenticated global search when `gh` is logged in.
 """
 
 from __future__ import annotations
@@ -21,14 +20,32 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+# Direct verified repos & their active bounty labels
+DIRECT_REPO_TARGETS = [
+    ("golemcloud/golem", "💎 Bounty"),
+    ("comet-ml/opik", "💎 Bounty"),
+    ("mendableai/firecrawl", "💎 Bounty"),
+    ("twentyhq/twenty", "💎 Bounty"),
+    ("activepieces/activepieces", "💎 Bounty"),
+    ("calcom/cal.com", "$500"),
+    ("calcom/cal.com", "$200"),
+    ("calcom/cal.com", "$100"),
+    ("calcom/cal.com", "$2K"),
+    ("projectdiscovery/nuclei", "bounty"),
+    ("projectdiscovery/subfinder", "bounty"),
+    ("mediar-ai/screenpipe", "💎 Bounty"),
+    ("oramasearch/orama", "💎 Bounty"),
+    ("CapSoftware/Cap", "💎 Bounty"),
+]
+
+# Matches "$1.5K", "$2K", "$500", "$1,500", "💎 $250"
+K_PATTERN = re.compile(r"\$\s*(\d+(?:\.\d+)?)\s*[kK]\b")
 USD_PATTERNS = [
     re.compile(r"\[\$\s*([1-9]\d{1,4}(?:,\d{3})*)(?:\.\d{2})?\]"),
     re.compile(r"\$\s*([1-9]\d{1,4}(?:,\d{3})*)(?:\.\d{2})?\b"),
     re.compile(r"\b([1-9]\d{1,4}(?:,\d{3})*)\s*USD\b", re.IGNORECASE),
     re.compile(r"[💎💰]\s*\$?\s*([1-9]\d{1,4}(?:,\d{3})*)\b"),
 ]
-
-SPAM_PATTERNS = ("airdrop", "memecoin", "sepolia", "bounty-plaza", "bounty-board", "bounty-bot", "casino")
 
 
 def get_github_token() -> str | None:
@@ -44,10 +61,10 @@ def get_github_token() -> str | None:
     return None
 
 
-def gh_get(url: str, token: str | None) -> dict[str, Any]:
+def gh_get(url: str, token: str | None) -> Any:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "omnibrain-bounty-sniper/1.2",
+        "User-Agent": "omnibrain-bounty-sniper/2.0",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     if token:
@@ -57,126 +74,159 @@ def gh_get(url: str, token: str | None) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def parse_amounts_from_text(text: str) -> list[int]:
+    vals: list[int] = []
+    for km in K_PATTERN.findall(text):
+        v = int(float(km) * 1000)
+        if 50 <= v <= 50000:
+            vals.append(v)
+    for pat in USD_PATTERNS:
+        for m in pat.findall(text):
+            v = int(m.replace(",", ""))
+            if 20 <= v <= 50000:
+                vals.append(v)
+    return vals
+
+
 def extract_usd_amount(issue: dict[str, Any]) -> int:
-    candidates: list[int] = []
     for lbl in issue.get("labels", []):
         name = lbl.get("name", "")
-        for pat in USD_PATTERNS:
-            for m in pat.findall(name):
-                val = int(m.replace(",", ""))
-                if 25 <= val <= 25000:
-                    candidates.append(val)
-    if candidates:
-        return max(candidates)
+        # Skip non-cash point labels like "💎 100 points"
+        if "point" in name.lower():
+            continue
+        vals = parse_amounts_from_text(name)
+        if vals:
+            return max(vals)
 
-    title = issue.get("title", "")
-    for pat in USD_PATTERNS:
-        for m in pat.findall(title):
-            val = int(m.replace(",", ""))
-            if 25 <= val <= 25000:
-                candidates.append(val)
-    if candidates:
-        return max(candidates)
+    vals = parse_amounts_from_text(issue.get("title", ""))
+    if vals:
+        return max(vals)
 
     body = (issue.get("body") or "")[:3500]
-    for pat in USD_PATTERNS:
-        for m in pat.findall(body):
-            val = int(m.replace(",", ""))
-            if 25 <= val <= 25000:
-                candidates.append(val)
-    return max(candidates) if candidates else 0
+    vals = parse_amounts_from_text(body)
+    return max(vals) if vals else 0
 
 
 def score_issue(usd: int, comments: int, age_days: float) -> float:
     competition_penalty = 1.0 + (comments * 0.45)
-    age_penalty = 1.0 + (max(age_days, 0.0) / 14.0)
-    base = usd if usd > 0 else 150
-    return round((base / competition_penalty) / (age_penalty ** 0.5), 2)
+    age_penalty = 1.0 + (max(age_days, 0.0) / 21.0)
+    base = usd if usd > 0 else 125
+    return round((base / competition_penalty) / (age_penalty ** 0.45), 2)
 
 
-def scan_bounties(min_usd: int = 50, max_comments: int = 15, max_age_days: int = 90) -> list[dict[str, Any]]:
+def scan_bounties(min_usd: int = 50, max_comments: int = 20, max_age_days: int = 180) -> list[dict[str, Any]]:
     token = get_github_token()
-    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max_age_days)).strftime("%Y-%m-%d")
-
-    queries = [
-        ("Algora Escrow", f"is:issue is:open no:assignee commenter:algora-pbc[bot] created:>={cutoff}"),
-        ("Opire Escrow", f"is:issue is:open no:assignee commenter:opire-bot[bot] created:>={cutoff}"),
-        ("Expensify Cash", f'is:issue is:open no:assignee org:Expensify label:"Help Wanted" created:>={cutoff}'),
-        ("ProjectDiscovery", f"is:issue is:open no:assignee org:projectdiscovery label:bounty created:>={cutoff}"),
-        ("tscircuit", f'is:issue is:open no:assignee org:tscircuit label:"💎 Bounty" created:>={cutoff}'),
-    ]
-
+    now = dt.datetime.now(dt.timezone.utc)
     seen_urls: set[str] = set()
     results: list[dict[str, Any]] = []
-    now = dt.datetime.now(dt.timezone.utc)
 
-    for source, q in queries:
-        encoded = urllib.parse.quote(q)
-        url = f"https://api.github.com/search/issues?q={encoded}&sort=created&order=desc&per_page=35"
+    for repo_name, label in DIRECT_REPO_TARGETS:
+        enc_label = urllib.parse.quote(label)
+        url = f"https://api.github.com/repos/{repo_name}/issues?state=open&labels={enc_label}&sort=created&direction=desc&per_page=25"
         try:
-            data = gh_get(url, token)
-        except Exception as exc:
-            print(f"[warn] Query '{source}' failed ({exc})", file=sys.stderr)
+            items = gh_get(url, token)
+        except Exception:
             continue
 
-        for item in data.get("items", []):
+        if not isinstance(items, list):
+            continue
+
+        for item in items:
             html_url = item.get("html_url", "")
             if not html_url or html_url in seen_urls or "pull_request" in item:
                 continue
             seen_urls.add(html_url)
 
+            # Skip already assigned or already rewarded issues
             if item.get("assignees"):
+                continue
+            lbl_names = [l.get("name", "") for l in item.get("labels", [])]
+            if any("rewarded" in ln.lower() for ln in lbl_names):
                 continue
 
             comments = int(item.get("comments", 0))
             if comments > max_comments:
                 continue
 
-            repo_api = item.get("repository_url", "")
-            repo_name = "/".join(repo_api.split("/")[-2:]) if repo_api else "unknown"
-            title = item.get("title", "").strip()
-            combined = f"{repo_name} {title}".lower()
-            if any(bad in combined for bad in SPAM_PATTERNS):
+            created_dt = dt.datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+            age_days = round((now - created_dt).total_seconds() / 86400.0, 1)
+            if age_days > max_age_days:
                 continue
 
             usd = extract_usd_amount(item)
-            # Some Algora bot comments store the USD amount in the comment rather than issue body;
-            # keep Algora/Opire issues with usd==0 flagged as 'Check issue' if min_usd <= 100
-            if usd < min_usd and not (usd == 0 and source in ("Algora Escrow", "Opire Escrow")):
+            # Keep `💎 Bounty` issues even if USD is specified in bot comment rather than label
+            if usd > 0 and usd < min_usd:
                 continue
-
-            created_str = item.get("created_at", "")
-            created_dt = dt.datetime.fromisoformat(created_str.replace("Z", "+00:00"))
-            age_days = round((now - created_dt).total_seconds() / 86400.0, 1)
-            labels = [l.get("name", "") for l in item.get("labels", [])]
 
             results.append(
                 {
-                    "source": source,
                     "repo": repo_name,
                     "number": item.get("number"),
-                    "title": title,
+                    "title": item.get("title", "").strip(),
                     "usd": usd,
                     "comments": comments,
                     "age_days": age_days,
-                    "labels": labels,
+                    "labels": lbl_names,
                     "score": score_issue(usd, comments, age_days),
                     "url": html_url,
                 }
             )
 
-    results.sort(key=lambda x: (x["score"], x["usd"]), reverse=True)
+    # Also run global search if authenticated with `gh auth login`
+    if token:
+        cutoff = (now - dt.timedelta(days=min(max_age_days, 90))).strftime("%Y-%m-%d")
+        q = urllib.parse.quote(f'is:issue is:open no:assignee label:"💎 Bounty" created:>={cutoff}')
+        try:
+            data = gh_get(f"https://api.github.com/search/issues?q={q}&sort=created&order=desc&per_page=40", token)
+            for item in data.get("items", []):
+                html_url = item.get("html_url", "")
+                if not html_url or html_url in seen_urls or "pull_request" in item or item.get("assignees"):
+                    continue
+                seen_urls.add(html_url)
+                comments = int(item.get("comments", 0))
+                if comments > max_comments:
+                    continue
+                repo_name = "/".join(item.get("repository_url", "").split("/")[-2:])
+                lbl_names = [l.get("name", "") for l in item.get("labels", [])]
+                if any("point" in ln.lower() or "rewarded" in ln.lower() for ln in lbl_names):
+                    continue
+                created_dt = dt.datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+                age_days = round((now - created_dt).total_seconds() / 86400.0, 1)
+                usd = extract_usd_amount(item)
+                if usd > 0 and usd < min_usd:
+                    continue
+                results.append(
+                    {
+                        "repo": repo_name,
+                        "number": item.get("number"),
+                        "title": item.get("title", "").strip(),
+                        "usd": usd,
+                        "comments": comments,
+                        "age_days": age_days,
+                        "labels": lbl_names,
+                        "score": score_issue(usd, comments, age_days),
+                        "url": html_url,
+                    }
+                )
+        except Exception:
+            pass
+
+    results.sort(key=lambda x: (x["usd"] > 0, x["score"], x["usd"]), reverse=True)
     return results
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Scan live verified GitHub cash bounties.")
-    parser.add_argument("--min-usd", type=int, default=100, help="Minimum USD bounty (default: 100)")
-    parser.add_argument("--max-comments", type=int, default=12, help="Max comments filter (default: 12)")
-    parser.add_argument("--days", type=int, default=90, help="Lookback window in days (default: 90)")
+    parser.add_argument("--min-usd", type=int, default=50, help="Minimum USD bounty (default: 50)")
+    parser.add_argument("--max-comments", type=int, default=20, help="Max comments filter (default: 20)")
+    parser.add_argument("--days", type=int, default=365, help="Lookback window in days (default: 365)")
     parser.add_argument("--limit", type=int, default=15, help="Top results to display (default: 15)")
     parser.add_argument("--json-out", type=str, default="", help="Optional path to save JSON output")
     args = parser.parse_args()
+
+    token = get_github_token()
+    if not token:
+        print("[note] Running unauthenticated direct-repo scan. Run `gh auth login` to unlock global GitHub search.")
 
     items = scan_bounties(min_usd=args.min_usd, max_comments=args.max_comments, max_age_days=args.days)
 
@@ -185,22 +235,19 @@ def main() -> None:
             json.dump(items, f, indent=2)
 
     if not items:
-        print("No matching verified bounties found. Try lowering --min-usd or increasing --days.")
+        print("No matching unassigned bounties found for current filters.")
         return
 
     print(f"\nFound {len(items)} verified unassigned cash bounties (showing top {min(args.limit, len(items))}):\n")
-    print(f"{'USD':>8} | {'AGE':>6} | {'CMTS':>4} | {'SOURCE':<16} | {'REPO':<28} | TITLE")
-    print("-" * 116)
+    print(f"{'USD':>8} | {'AGE':>6} | {'CMTS':>4} | {'REPO':<28} | TITLE & LINK")
+    print("-" * 108)
     for row in items[: args.limit]:
-        usd_str = f"${row['usd']:,}" if row["usd"] > 0 else "Escrow$"
+        usd_str = f"${row['usd']:,}" if row["usd"] > 0 else "💎Bounty"
         age_str = f"{row['age_days']}d"
         repo_short = row["repo"][:28]
-        title_short = row["title"][:52]
-        print(
-            f"{usd_str:>8} | {age_str:>6} | {row['comments']:>4} | {row['source']:<16} | "
-            f"{repo_short:<28} | {title_short}"
-        )
-        print(f"{'':>8}   {'':>6}   {'':>4}   {'':<16}   {'':<28}   -> {row['url']}")
+        title_short = row["title"][:56]
+        print(f"{usd_str:>8} | {age_str:>6} | {row['comments']:>4} | {repo_short:<28} | {title_short}")
+        print(f"{'':>8}   {'':>6}   {'':>4}   {'':<28}   -> {row['url']}")
 
 
 if __name__ == "__main__":

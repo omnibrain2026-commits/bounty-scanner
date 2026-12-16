@@ -2,9 +2,9 @@
 """
 Apify Store Exact Title Gap Finder.
 
-Checks strict Actor TITLE matches (not Apify's padded fallback results) across
-high-value B2B registries and SaaS platforms to find verticals with < 5 direct
-competitors and proven B2B buyer appetite.
+Checks strict Actor TITLE matches across B2B registries, SaaS ecosystems, and
+MCP Agent tools, ranking opportunities by Demand-to-Competition Ratio
+(30-day active buyers per direct Pay-Per-Event competitor).
 """
 
 from __future__ import annotations
@@ -14,29 +14,27 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-# (search_query, strict_title_tokens, target_description)
 TARGETS = [
-    ("brokercheck", ["brokercheck", "finra"], "FINRA BrokerCheck / SEC RIA Wealth Advisor Leads"),
+    ("mcp server", ["mcp"], "MCP Server Actors for Claude/Cursor/Agents (Fastest-growing Apify category)"),
+    ("shopify app store", ["shopify app"], "Shopify App Store Reviews & Merchant Churn Lead Gen"),
+    ("whop", ["whop"], "Whop Communities, Clipping Campaigns & Creator Intelligence"),
     ("sec form d", ["form d", "sec filing", "edgar"], "SEC Form D Newly Funded Startups (Daily B2B Sales Trigger)"),
-    ("fda 510k", ["fda", "510k", "510(k)", "warning letter"], "FDA 510(k) Clearances & Warning Letters (Medtech/Compliance Leads)"),
-    ("energov", ["energov", "tyler"], "Tyler EnerGov Municipal Building Permits (Used by 100s of US cities)"),
+    ("hubspot marketplace", ["hubspot"], "HubSpot App Marketplace & Agency Partner Leads"),
     ("opengov", ["opengov"], "OpenGov Municipal Procurement Bids & Permits"),
+    ("energov", ["energov", "tyler"], "Tyler EnerGov Municipal Building Permits (100s of US cities)"),
     ("accela", ["accela"], "Accela Citizen Access Municipal Building Permits"),
-    ("liquor license", ["liquor", "abc license", "tabc"], "State Liquor / Hospitality License Filings (POS & Vendor Leads)"),
-    ("tdlr", ["tdlr"], "Texas TDLR Licensed Contractors & Trades Database"),
-    ("dbpr", ["dbpr"], "Florida DBPR Licensed Contractors & Real Estate"),
-    ("cslb", ["cslb"], "California CSLB Contractor License Registry"),
-    ("fmcsa", ["fmcsa", "safer"], "FMCSA / DOT Trucking Carrier Fleet & Contact Enrichment"),
     ("sam.gov", ["sam.gov"], "SAM.gov Federal Contract Opportunities & Awards"),
-    ("shopify app store", ["shopify app"], "Shopify App Store Reviews & Merchant Churn Leads"),
     ("capterra", ["capterra"], "Capterra B2B Software Reviews (Competitor Churn Leads)"),
+    ("fmcsa", ["fmcsa", "safer"], "FMCSA / DOT Trucking Carrier Fleet & Contact Enrichment"),
+    ("dbpr", ["dbpr"], "Florida DBPR Licensed Contractors & Real Estate"),
+    ("tdlr", ["tdlr"], "Texas TDLR Licensed Contractors & Trades Database"),
 ]
 
 
 def query_apify_store(keyword: str, limit: int = 30) -> list[dict[str, Any]]:
     encoded = urllib.parse.quote(keyword)
     url = f"https://api.apify.com/v2/store?search={encoded}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "omnibrain-apify-gap-scanner/1.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "omnibrain-apify-gap-scanner/2.0"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     return payload.get("data", {}).get("items", [])
@@ -73,6 +71,7 @@ def analyze_targets() -> list[dict[str, Any]]:
             if len(examples) < 2:
                 examples.append(f"{title_raw} ({u30} u/30d)")
 
+        buyers_per_ppe = round(users_30d / max(ppe_matches, 1), 1)
         rows.append(
             {
                 "query": query,
@@ -80,24 +79,25 @@ def analyze_targets() -> list[dict[str, Any]]:
                 "title_matches": title_matches,
                 "ppe_matches": ppe_matches,
                 "users_30d": users_30d,
+                "buyers_per_ppe": buyers_per_ppe,
                 "examples": examples,
             }
         )
 
-    rows.sort(key=lambda r: (r["ppe_matches"], -r["users_30d"]))
+    rows.sort(key=lambda r: (r["buyers_per_ppe"], -r["ppe_matches"]), reverse=True)
     return rows
 
 
 def main() -> None:
     rows = analyze_targets()
-    print("\n=== APIFY STORE STRICT TITLE-MATCH GAP REPORT ===\n")
-    print(f"{'TARGET':<18} | {'ACTORS':>6} | {'PPE':>4} | {'30D USERS':>9} | EXISTING TITLE COMPETITORS")
-    print("-" * 112)
+    print("\n=== APIFY STORE B2B OPPORTUNITY RANKING (BY BUYERS PER COMPETITOR) ===\n")
+    print(f"{'TARGET':<20} | {'PPE':>4} | {'30D USERS':>9} | {'USERS/ACTOR':>11} | TOP EXISTING ACTORS")
+    print("-" * 114)
     for r in rows:
         ex_str = "; ".join(r["examples"]) if r["examples"] else "0 DIRECT ACTORS — WIDE OPEN!"
         print(
-            f"{r['query']:<18} | {r['title_matches']:>6} | {r['ppe_matches']:>4} | "
-            f"{r['users_30d']:>9} | {ex_str[:66]}"
+            f"{r['query']:<20} | {r['ppe_matches']:>4} | {r['users_30d']:>9} | "
+            f"{r['buyers_per_ppe']:>11} | {ex_str[:62]}"
         )
 
 
