@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Apify Store Niche Gap Finder.
+Apify Store Exact Niche Gap Finder.
 
-Queries Apify's public Store API across high-value B2B data verticals to find
-underserved niches with real business demand and low Pay-Per-Event competition.
+Distinguishes EXACT title/description competitors from Apify's fuzzy search
+fallback so we can pinpoint high-demand B2B data sources with 0-3 direct
+Pay-Per-Event competitors.
 """
 
 from __future__ import annotations
@@ -13,86 +14,89 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-VERTICALS = [
-    ("building permits", "Municipal & county construction permit filings for home-service lead gen"),
-    ("contractor license", "State contractor licensing boards (CSLB, DBPR, TDLR) for B2B outreach"),
-    ("fmcsa", "DOT / FMCSA trucking & freight carrier authority / fleet data"),
-    ("npi registry", "US Healthcare provider & clinic NPI lookup + enrichment"),
-    ("procurement", "Government RFPs, municipal bids, and SAM.gov contract awards"),
-    ("ucc filing", "Secretary of State LLC / UCC filings for SMB financing & B2B sales"),
-    ("health inspection", "Restaurant & hospitality inspection filings for B2B vendor outreach"),
-    ("commercial real estate", "CRE listings, auctions, and property tax / parcel data"),
-    ("shopify leads", "E-commerce store tech-stack, contact & SKU enrichment"),
-    ("chrome web store", "Extension & SaaS marketplace intelligence / review monitors"),
+# Specific B2B scraper targets where sister tools prove paid demand
+TARGETS = [
+    ("cslb", ["cslb", "california contractor"], "California CSLB Contractor License Lookup (800k+ contractors)"),
+    ("tdlr", ["tdlr", "texas license", "texas contractor"], "Texas TDLR Licensed Contractors & Trades Database"),
+    ("dbpr", ["dbpr", "florida license", "florida contractor"], "Florida DBPR Contractor & Real Estate Licensees"),
+    ("accela", ["accela", "building permit"], "Accela Citizen Access Municipal Building Permits (100s of US cities)"),
+    ("opengov", ["opengov", "permit", "procurement"], "OpenGov Municipal Permits & Procurement Portals"),
+    ("sam.gov", ["sam.gov", "federal contract"], "SAM.gov Federal Contract Opportunities & Awards"),
+    ("fmcsa", ["fmcsa", "dot carrier", "motor carrier"], "FMCSA SAFER Motor Carrier & Trucking Fleet Enrichment"),
+    ("skool", ["skool"], "Skool Communities & Creator Lead Discovery"),
+    ("beehiiv", ["beehiiv", "newsletter"], "Beehiiv / Substack B2B Newsletter & Sponsor Discovery"),
+    ("clutch", ["clutch.co", "clutch"], "Clutch.co B2B Agency Directory & Verified Reviews"),
+    ("capterra", ["capterra"], "Capterra SaaS Reviews (1-2 star churn lead gen)"),
+    ("shopify app store", ["shopify app"], "Shopify App Store Merchant & Competitor Review Intelligence"),
 ]
 
 
-def query_apify_store(keyword: str, limit: int = 25) -> list[dict[str, Any]]:
+def query_apify_store(keyword: str, limit: int = 30) -> list[dict[str, Any]]:
     encoded = urllib.parse.quote(keyword)
     url = f"https://api.apify.com/v2/store?search={encoded}&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "omnibrain-apify-gap-scanner/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "omnibrain-apify-gap-scanner/1.1"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
     return payload.get("data", {}).get("items", [])
 
 
-def analyze_verticals() -> list[dict[str, Any]]:
-    report: list[dict[str, Any]] = []
-    for kw, rationale in VERTICALS:
+def analyze_targets() -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for query, match_terms, desc in TARGETS:
         try:
-            items = query_apify_store(kw)
+            items = query_apify_store(query)
         except Exception as exc:
-            print(f"[warn] Failed querying '{kw}': {exc}")
+            print(f"[warn] Failed '{query}': {exc}")
             continue
 
-        total_actors = len(items)
-        ppe_actors = 0
-        active_30d_users = 0
-        top_actor_examples: list[str] = []
+        exact_count = 0
+        exact_ppe = 0
+        exact_30d_users = 0
+        direct_examples: list[str] = []
 
         for it in items:
+            title = (it.get("title") or "").lower()
+            name = (it.get("name") or "").lower()
+            summary = (it.get("description") or "").lower()
+            haystack = f"{title} {name} {summary}"
+            if not any(term in haystack for term in match_terms):
+                continue
+
+            exact_count += 1
             stats = it.get("stats") or {}
             u30 = int(stats.get("totalUsers30Days") or 0)
-            active_30d_users += u30
-            pricing = it.get("currentPricingInfo") or {}
-            model = pricing.get("pricingModel", "FREE")
+            exact_30d_users += u30
+            model = (it.get("currentPricingInfo") or {}).get("pricingModel", "FREE")
             if model == "PAY_PER_EVENT":
-                ppe_actors += 1
-            if len(top_actor_examples) < 3:
-                title = it.get("title") or it.get("name") or "unknown"
-                top_actor_examples.append(f"{title} ({u30} 30d users, {model})")
+                exact_ppe += 1
+            if len(direct_examples) < 2:
+                direct_examples.append(f"{it.get('title')} ({u30} u/30d, {model})")
 
-        # High opportunity = low supply of modern PPE actors (< 6) or strong 30d user proof without saturation
-        saturation_penalty = 1 + (ppe_actors * 1.8) + (total_actors * 0.35)
-        demand_signal = 25 + min(active_30d_users, 800)
-        opportunity_score = round(demand_signal / saturation_penalty, 2)
-
-        report.append(
+        rows.append(
             {
-                "keyword": kw,
-                "rationale": rationale,
-                "matching_actors": total_actors,
-                "ppe_competitors": ppe_actors,
-                "users_30d_sum": active_30d_users,
-                "opportunity_score": opportunity_score,
-                "top_examples": top_actor_examples,
+                "query": query,
+                "desc": desc,
+                "exact_count": exact_count,
+                "exact_ppe": exact_ppe,
+                "exact_30d_users": exact_30d_users,
+                "examples": direct_examples,
             }
         )
 
-    report.sort(key=lambda r: (r["ppe_competitors"], -r["users_30d_sum"]))
-    return report
+    rows.sort(key=lambda r: (r["exact_ppe"], -r["exact_30d_users"]))
+    return rows
 
 
 def main() -> None:
-    rows = analyze_verticals()
-    print("\n=== APIFY STORE B2B NICHE GAP REPORT ===\n")
-    print(f"{'KEYWORD':<23} | {'ACTORS':>6} | {'PPE COMP':>8} | {'30D USERS':>9} | TOP EXISTING ACTORS")
-    print("-" * 110)
+    rows = analyze_targets()
+    print("\n=== APIFY STORE EXACT B2B NICHE GAP REPORT ===\n")
+    print(f"{'NICHE':<18} | {'EXACT':>5} | {'PPE':>4} | {'30D USERS':>9} | DIRECT COMPETITORS & DEMAND SIGNAL")
+    print("-" * 112)
     for r in rows:
-        top_str = "; ".join(r["top_examples"][:2]) if r["top_examples"] else "NONE (Wide open!)"
+        ex_str = "; ".join(r["examples"]) if r["examples"] else "0 DIRECT ACTORS (Wide-open gap!)"
         print(
-            f"{r['keyword']:<23} | {r['matching_actors']:>6} | {r['ppe_competitors']:>8} | "
-            f"{r['users_30d_sum']:>9} | {top_str[:58]}"
+            f"{r['query']:<18} | {r['exact_count']:>5} | {r['exact_ppe']:>4} | "
+            f"{r['exact_30d_users']:>9} | {ex_str[:66]}"
         )
 
 
