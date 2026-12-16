@@ -23,8 +23,9 @@ import urllib.request
 from typing import Any
 
 # Authenticated org-wide queries (catches all sub-repos inside each organization!)
+# Note: Expensify auto-assigns an internal triage lead on open `Help Wanted` issues, so we omit `no:assignee` there.
 ORG_QUERIES = [
-    ("Expensify", 'is:issue is:open no:assignee org:Expensify label:"Help Wanted"'),
+    ("Expensify", 'is:issue is:open org:Expensify label:"Help Wanted" label:External -"Awaiting Payment"'),
     ("tscircuit", 'is:issue is:open no:assignee org:tscircuit label:"💎 Bounty"'),
     ("Cal.com", 'is:issue is:open no:assignee org:calcom label:"💎 Bounty","$100","$200","$500","$2K"'),
     ("ProjectDiscovery", "is:issue is:open no:assignee org:projectdiscovery label:bounty"),
@@ -128,12 +129,14 @@ def scan_bounties(min_usd: int = 25, max_comments: int = 20, max_age_days: int =
 
         for item in data.get("items", []):
             html_url = item.get("html_url", "")
-            if not html_url or html_url in seen_urls or "pull_request" in item or item.get("assignees"):
+            if not html_url or html_url in seen_urls or "pull_request" in item:
+                continue
+            if org_label != "Expensify" and item.get("assignees"):
                 continue
             seen_urls.add(html_url)
 
             lbl_names = [l.get("name", "") for l in item.get("labels", [])]
-            if any("rewarded" in ln.lower() for ln in lbl_names):
+            if any(k in ln.lower() for ln in lbl_names for k in ("rewarded", "awaiting payment", " reviewing")):
                 continue
 
             comments = int(item.get("comments", 0))
